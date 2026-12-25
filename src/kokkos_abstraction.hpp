@@ -16,10 +16,13 @@
 // the public, perform publicly and display publicly, and to permit others to do
 // so.
 //========================================================================================
+// This file was made in part with generative AI.
 
 #ifndef KOKKOS_ABSTRACTION_HPP_
 #define KOKKOS_ABSTRACTION_HPP_
 
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -504,7 +507,13 @@ struct par_dispatch_impl<Tag, Pattern, Function, TypeList<Bounds...>, TypeList<A
     Kokkos::Array<int, Nouter> tiling;
     for (int i = 0; i < Nouter - 1; i++)
       tiling[i] = 1;
-    tiling[Nouter - 1] = bound_arr[Nouter - 1].e + 1 - bound_arr[Nouter - 1].s;
+    // Cap the innermost tile at the backend's maximum total tile size (512 on CUDA)
+    const auto max_tile =
+        Kokkos::MDRangePolicy<Kokkos::Rank<Rank>>(exec_space, {bound_arr[OuterIs].s...},
+                                                  {(1 + bound_arr[OuterIs].e)...})
+            .max_total_tile_size();
+    tiling[Nouter - 1] = static_cast<int>(std::min<std::int64_t>(
+        bound_arr[Nouter - 1].e + 1 - bound_arr[Nouter - 1].s, max_tile));
     kokkos_dispatch(Tag(), name,
                     Kokkos::Experimental::require(
                         Kokkos::MDRangePolicy<Kokkos::Rank<Rank>>(

@@ -16,7 +16,10 @@
 // the public, perform publicly and display publicly, and to permit others to do
 // so.
 //========================================================================================
+// This file was made in part with generative AI.
 
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
 #include <limits>
 #include <random>
@@ -588,6 +591,21 @@ TEST_CASE("Parallel reduce", "[par_reduce]") {
   SECTION("5D loops") { test_wrapper_reduce_nd<5, 10>(default_exec_space); }
   SECTION("6D loops") { test_wrapper_reduce_nd<6, 10>(default_exec_space); }
   SECTION("7D loops") { test_wrapper_reduce_nd<7, 10>(default_exec_space); }
+}
+
+TEST_CASE("par_reduce with an innermost extent above the maximum tile size",
+          "[par_reduce]") {
+  auto exec_space = DevExecSpace();
+  const auto max_tile = Kokkos::MDRangePolicy<Kokkos::Rank<2>>(exec_space, {0, 0}, {1, 1})
+                            .max_total_tile_size();
+  // Host backends report no practical maximum, so bound the extent there
+  const int nx = static_cast<int>(std::min<std::int64_t>(max_tile, 1 << 20)) + 1;
+  std::int64_t sum = 0;
+  parthenon::par_reduce(
+      parthenon::loop_pattern_mdrange_tag, PARTHENON_AUTO_LABEL, exec_space, 0, 1, 0,
+      nx - 1, KOKKOS_LAMBDA(const int j, const int i, std::int64_t &lsum) { lsum += i; },
+      Kokkos::Sum<std::int64_t>(sum));
+  REQUIRE(sum == static_cast<std::int64_t>(nx) * (nx - 1));
 }
 
 // add our own loop bound type
