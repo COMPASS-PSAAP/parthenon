@@ -156,7 +156,7 @@ int CountWrong(Mesh *pmesh, const std::string &stage, const std::string &field,
 } // namespace
 
 TEST_CASE("Solver vector utilities give identical results for any chunk size",
-          "[solvers][utils]") {
+          "[solvers][utils][MPI]") {
   struct Layout {
     std::array<int, 3> nx, nb;
   };
