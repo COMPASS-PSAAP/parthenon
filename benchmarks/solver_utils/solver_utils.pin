@@ -1,0 +1,46 @@
+# ========================================================================================
+#  Parthenon performance portable AMR framework
+#  Copyright(C) 2026 The Parthenon collaboration
+#  Licensed under the 3-clause BSD License, see LICENSE file for details
+# ========================================================================================
+
+# This file was made in part with generative AI.
+
+# The mesh for solver-utils-benchmark: 256^2 in one block. Change it on the command
+# line, e.g. parthenon/mesh/nx1=1024 parthenon/meshblock/nx1=256
+
+<parthenon/job>
+problem_id = solver_utils
+
+<parthenon/mesh>
+nghost = 2
+
+nx1 = 256
+x1min = 0.0
+x1max = 1.0
+ix1_bc = periodic
+ox1_bc = periodic
+
+nx2 = 256
+x2min = 0.0
+x2max = 1.0
+ix2_bc = periodic
+ox2_bc = periodic
+
+nx3 = 1
+x3min = 0.0
+x3max = 1.0
+ix3_bc = periodic
+ox3_bc = periodic
+
+<parthenon/meshblock>
+nx1 = 256
+nx2 = 256
+nx3 = 1
+
+<solver_utils>
+nwarmup = 5
+ncalls = 50
+nrepeat = 5
+# 0 is one team per block, the behavior before chunking
+chunk_sizes = 0, 512, 1024, 2048, 4096, 8192, 16384, 65536
