@@ -10,7 +10,8 @@
 // scalar field of real MeshData, at each chunk size in <solver_utils>/chunk_sizes (0 for
 // one team per block, the behavior before chunking), against two loops that exist only
 // here: a flat par_for over (b, k, j, i) and a Kokkos::RangePolicy over the same memory,
-// the bandwidth ceiling. The mesh comes from the input file and the command line, e.g.
+// the bandwidth ceiling. Times MGSolver::Jacobi at each chunk size as well. The mesh
+// comes from the input file and the command line, e.g.
 //   solver-utils-benchmark -i solver_utils.pin parthenon/mesh/nx1=1024 \
 //     parthenon/meshblock/nx1=256
 // Prints one CSV row per utility, variant, and chunk size.
@@ -27,6 +28,7 @@
 #include <parthenon/package.hpp>
 
 #include "parthenon_manager.hpp"
+#include "solvers/mg_solver.hpp"
 #include "solvers/solver_utils.hpp"
 
 namespace {
@@ -40,6 +42,14 @@ struct x : public variable_names::base_t<false> {
   static std::string name() { return "x"; }
 };
 using TL = TypeList<x>;
+
+// Just enough of an equations type to construct an MGSolver and call its Jacobi kernel
+struct JacobiEquations {
+  using IndependentVars = TL;
+  using md_t = std::shared_ptr<MeshData<Real>>;
+  TaskID Ax(TaskList &, TaskID dependence, md_t &, md_t &, md_t &) { return dependence; }
+  TaskStatus SetDiagonal(md_t &, md_t &) { return TaskStatus::complete; }
+};
 
 struct Pointers {
   Real *a, *b, *out;
@@ -184,6 +194,7 @@ int main(int argc, char *argv[]) {
     const int nrepeat = pin->GetOrAddInteger("solver_utils", "nrepeat", 5);
     const auto chunk_sizes = pin->GetOrAddVector<int>(
         "solver_utils", "chunk_sizes", {0, 512, 1024, 2048, 4096, 8192, 16384, 65536});
+    const int default_chunk = utils::GetVectorChunkSize();
 
     auto &md_a = pmesh->mesh_data.GetOrAdd("base", 0);
     auto &md_b = pmesh->mesh_data.Add("b", md_a);
@@ -202,6 +213,8 @@ int main(int argc, char *argv[]) {
     const int nentire = (kb.e - kb.s + 1) * nj * ni;
     const int ni_int = ibi.e - ibi.s + 1, nj_int = jbi.e - jbi.s + 1;
     const int ninterior = (kbi.e - kbi.s + 1) * nj_int * ni_int;
+    // Jacobi's points per plane, from the first interior cell to the last
+    const int nplane = (nj_int - 1) * ni + ni_int;
 
     // Each block's x in the three containers, for the RangePolicy loops
     Kokkos::View<Pointers *> ptrs("ptrs", nblocks);
@@ -250,8 +263,18 @@ int main(int argc, char *argv[]) {
         {"SetToZero", "flat", -1, zero_bytes, [&]() { FlatSetToZero(md_out.get()); }});
     variants.push_back({"SetToZero", "range", -1, zero_bytes,
                         [&]() { RangeSetToZero(ptrs, ibi, jbi, kbi, nj, ni); }});
+    // Jacobi reads four fields and writes one; here the right-hand side doubles as the
+    // diagonal and b as the old iterate
+    solvers::MGSolver<JacobiEquations> mg("base", "b", "base", solvers::MGParams());
+    const double jacobi_bytes =
+        5.0 * sizeof(Real) * nblocks * (kbi.e - kbi.s + 1) * nplane;
+    for (const int c : chunk_sizes) {
+      variants.push_back({"Jacobi", "chunked", c, jacobi_bytes,
+                          [&]() { mg.Jacobi(md_a, md_b, md_a, md_b, md_out, 0.8); }});
+    }
 
     if (Globals::my_rank == 0) {
+      std::printf("# default chunk size %d\n", default_chunk);
       std::printf("# ndim,nx1,nx2,nx3,mb_nx1,mb_nx2,mb_nx3,nghost,nblocks,util,variant,"
                   "chunk,teams,bytes_per_call,us_median,us_min,GBps_median,check\n");
     }
@@ -282,9 +305,14 @@ int main(int argc, char *argv[]) {
       }
       int teams = -1;
       if (v.variant == "chunked") {
-        teams = nblocks * (v.util == "SetToZero"
-                               ? utils::VectorChunks(ninterior / ni_int, ni_int).number
-                               : utils::VectorChunks(nentire).number);
+        const int zero_cells = std::min(utils::GetVectorChunkSize(), INT_MAX / 4) * 4;
+        teams =
+            v.util == "SetToZero"
+                ? nblocks *
+                      utils::VectorChunks(ninterior / ni_int, ni_int, zero_cells).number
+            : v.util == "Jacobi"
+                ? nblocks * (kbi.e - kbi.s + 1) * utils::VectorChunks(nplane).number
+                : nblocks * utils::VectorChunks(nentire).number;
       }
       if (Globals::my_rank == 0) {
         std::printf("%d,%d,%d,%d,%d,%d,%d,%d,%d,%s,%s,%s,%d,%.0f,%.3f,%.3f,%.2f,%s\n",
