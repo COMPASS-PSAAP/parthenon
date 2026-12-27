@@ -17,9 +17,11 @@
 #define SOLVERS_SOLVER_UTILS_HPP_
 
 #include <algorithm>
+#include <climits>
 #include <limits>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -157,9 +159,16 @@ namespace utils {
 // CopyData, SetToZero, and AddFieldsAndStore split each block's cells into chunks of at
 // most this many and launch one team per chunk, rather than one per block, so that a
 // few large blocks still occupy a whole GPU. A chunk size of at least a block's cell
-// count launches one team per block.
+// count launches one team per block. SetToZero and MGSolver::Jacobi use them too;
+// SetToZero takes chunks four times as large.
+//
+// The default follows benchmarks/solver_utils. On an A100, chunks of 256 to 2048 cells
+// ran fastest for every layout tried, and 8192 took about twice as long as 1024 at
+// 1024^2; SetToZero ran fastest near 4096. On a CPU, chunks of 8192 cost 8 to 20% with
+// 16 or more blocks, and 65536 matched one team per block while still splitting a
+// 1024^2 block.
 inline int &VectorChunkSizeStorage() {
-  static int chunk_size = 8192;
+  static int chunk_size = std::is_same_v<DevExecSpace, HostExecSpace> ? 65536 : 1024;
   return chunk_size;
 }
 inline int GetVectorChunkSize() { return VectorChunkSizeStorage(); }
@@ -169,13 +178,14 @@ inline void SetVectorChunkSize(const int chunk_size) {
 }
 
 // n items, each of item_size cells, in chunks of at least one item and at most
-// GetVectorChunkSize() cells, the last of which may be short. A MeshData without blocks
-// has no items and no chunks
+// max_cells cells, the last of which may be short. A MeshData without blocks has no
+// items and no chunks
 struct VectorChunks {
   int nitems, size, number;
-  explicit VectorChunks(const int n, const int item_size = 1)
-      : nitems(n), size(std::clamp(GetVectorChunkSize() / std::max(item_size, 1), 1,
-                                   std::max(n, 1))),
+  explicit VectorChunks(const int n, const int item_size = 1,
+                        const int max_cells = GetVectorChunkSize())
+      : nitems(n),
+        size(std::clamp(max_cells / std::max(item_size, 1), 1, std::max(n, 1))),
         number((n + size - 1) / size) {}
   KOKKOS_INLINE_FUNCTION IndexRange operator()(const int chunk) const {
     return IndexRange{chunk * size, Kokkos::min((chunk + 1) * size, nitems) - 1};
@@ -268,7 +278,8 @@ TaskStatus SetToZero(const std::shared_ptr<MeshData<Real>> &md) {
   const IndexRange ib0 = md->GetBoundsI(IndexDomain::interior, te);
   const IndexRange jb0 = md->GetBoundsJ(IndexDomain::interior, te);
   const IndexRange kb0 = md->GetBoundsK(IndexDomain::interior, te);
-  const VectorChunks chunks((jb0.e - jb0.s + 1) * (kb0.e - kb0.s + 1), ib0.e - ib0.s + 1);
+  const VectorChunks chunks((jb0.e - jb0.s + 1) * (kb0.e - kb0.s + 1), ib0.e - ib0.s + 1,
+                            std::min(GetVectorChunkSize(), INT_MAX / 4) * 4);
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "SetFieldsToZero", DevExecSpace(),
       scratch_size_in_bytes, scratch_level, 0, pack.GetNBlocks() - 1, 0,

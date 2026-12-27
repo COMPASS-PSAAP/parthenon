@@ -8,7 +8,7 @@
 
 
 ### Changed (changing behavior/API/variables/...)
-- [[COMPASS-PSAAP PR 4]](https://github.com/COMPASS-PSAAP/parthenon/pull/4) Launch one team per chunk of a block, not per block, in the solver vector utilities, with the chunk size settable at run time, so a few large blocks fill a GPU
+- [[COMPASS-PSAAP PR 4]](https://github.com/COMPASS-PSAAP/parthenon/pull/4) Launch one team per chunk of a block, not per block, in the solver vector utilities and the multigrid `Jacobi` smoother, with a per-backend default chunk size settable at run time, so a few large blocks fill a GPU
 - [[PR 1446]](https://github.com/parthenon-hpc-lab/parthenon/pull/1446) Die on repeatedly receiving SIGINT
 - [[COMPASS-PSAAP PR 1]](https://github.com/COMPASS-PSAAP/parthenon/pull/1) Bump Kokkos to 5.3.0 and require Kokkos >= 5.1 and CMake >= 3.22
 

@@ -7,6 +7,7 @@
 // This file was made in part with generative AI.
 
 #include <climits>
+#include <cmath>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -23,7 +24,9 @@
 #include "pack/sparse_pack/make_pack_descriptor.hpp"
 #include "pack/sparse_pack/sparse_pack.hpp"
 #include "parameter_input.hpp"
+#include "solvers/mg_solver.hpp"
 #include "solvers/solver_utils.hpp"
+#include "utils/robust.hpp"
 
 namespace {
 
@@ -62,6 +65,19 @@ struct s_0 : public parthenon::variable_names::base_t<false> {
   static std::string name() { return "s_0"; }
 };
 using TL = TypeList<u, w, s_0>;
+
+// Just enough of an equations type to construct an MGSolver and call its Jacobi kernel
+struct JacobiEquations {
+  using IndependentVars = TL;
+  using md_t = std::shared_ptr<MeshData<Real>>;
+  parthenon::TaskID Ax(parthenon::TaskList &, parthenon::TaskID dependence, md_t &,
+                       md_t &, md_t &) {
+    return dependence;
+  }
+  parthenon::TaskStatus SetDiagonal(md_t &, md_t &) {
+    return parthenon::TaskStatus::complete;
+  }
+};
 
 const std::vector<std::string> kBetween{"fa", "fb", "fc"};
 const std::vector<std::string> kAcross{"u", "w", "s_0"};
@@ -178,7 +194,9 @@ TEST_CASE("Solver vector utilities give identical results for any chunk size",
   auto &md = pmesh->mesh_data.GetOrAdd("base", 0);
   auto &md_b = pmesh->mesh_data.Add("b", md);
   auto &md_out = pmesh->mesh_data.Add("out", md);
-  const std::vector<std::string> stages{"base", "b", "out"};
+  auto &md_diag = pmesh->mesh_data.Add("diag", md);
+  auto &md_new = pmesh->mesh_data.Add("new", md);
+  const std::vector<std::string> stages{"base", "b", "out", "diag", "new"};
   auto fill_all = [&]() {
     for (int f = 0; f < kBetween.size(); ++f)
       Fill(pmesh, "base", kBetween[f], f);
@@ -205,6 +223,7 @@ TEST_CASE("Solver vector utilities give identical results for any chunk size",
     };
   };
 
+  const int default_chunk = utils::GetVectorChunkSize();
   utils::SetVectorChunkSize(chunk);
   REQUIRE(utils::GetVectorChunkSize() == chunk);
 
@@ -298,5 +317,62 @@ TEST_CASE("Solver vector utilities give identical results for any chunk size",
     REQUIRE(CountWrong(pmesh, "base", "fa", unchanged(seed_of("fa"))) == 0);
   }
 
-  utils::SetVectorChunkSize(INT_MAX);
+  SECTION("MGSolver::Jacobi matches one team per block and the update formula") {
+    // Jacobi updates each interior plane from its first interior cell to its last,
+    // including the ghost cells between rows, and leaves every other cell alone
+    parthenon::solvers::MGSolver<JacobiEquations> mg("base", "out", "base",
+                                                     parthenon::solvers::MGParams());
+    const Real weight = 0.75;
+    auto run = [&](int chunk_size) {
+      fill_all();
+      utils::SetVectorChunkSize(chunk_size);
+      mg.Jacobi(md, md_b, md_diag, md_out, md_new, weight);
+      std::vector<decltype(HostView(nullptr, "", ""))> result;
+      for (auto &pmb : pmesh->block_list)
+        for (const auto &f : kAcross)
+          if (pmb->IsAllocated(f)) result.push_back(HostView(pmb.get(), "new", f));
+      return result;
+    };
+    const auto whole = run(INT_MAX);
+    const auto chunked = run(chunk);
+    REQUIRE(whole.size() == chunked.size());
+    int n = 0, nwrong = 0, nunequal = 0;
+    for (auto &pmb : pmesh->block_list) {
+      const auto &cb = pmb->cellbounds;
+      const auto ib = cb.GetBoundsI(IndexDomain::interior);
+      const auto jb = cb.GetBoundsJ(IndexDomain::interior);
+      const auto kb = cb.GetBoundsK(IndexDomain::interior);
+      for (const auto &f : kAcross) {
+        if (!pmb->IsAllocated(f)) continue;
+        const auto &h = chunked[n];
+        const auto &hw = whole[n++];
+        const int nx = h.extent_int(3);
+        for (int c = 0; c < h.extent_int(0); ++c)
+          for (int k = 0; k < h.extent_int(1); ++k)
+            for (int j = 0; j < h.extent_int(2); ++j)
+              for (int i = 0; i < nx; ++i) {
+                auto value = [&](const std::string &stage) {
+                  return Value(across_seed(stage, f), pmb->gid, c, k, j, i);
+                };
+                const bool updated = kb.s <= k && k <= kb.e &&
+                                     jb.s * nx + ib.s <= j * nx + i &&
+                                     j * nx + i <= jb.e * nx + ib.e;
+                const Real xo = value("out"), diag = value("diag");
+                const Real expected =
+                    updated
+                        ? weight * parthenon::robust::ratio(
+                                       value("base") - (value("b") - diag * xo), diag) +
+                              (1.0 - weight) * xo
+                        : value("new");
+                if (std::abs(h(c, k, j, i) - expected) > 1e-12 * std::abs(expected))
+                  ++nwrong;
+                if (h(c, k, j, i) != hw(c, k, j, i)) ++nunequal;
+              }
+      }
+    }
+    REQUIRE(nwrong == 0);
+    REQUIRE(nunequal == 0);
+  }
+
+  utils::SetVectorChunkSize(default_chunk);
 }
