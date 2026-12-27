@@ -13,6 +13,7 @@
 - [[COMPASS-PSAAP PR 1]](https://github.com/COMPASS-PSAAP/parthenon/pull/1) Bump Kokkos to 5.3.0 and require Kokkos >= 5.1 and CMake >= 3.22
 
 ### Fixed (not changing behavior/API/variables/...)
+- [[COMPASS-PSAAP PR 5]](https://github.com/COMPASS-PSAAP/parthenon/pull/5) Stop BiCGSTAB at a breakdown, a zero or non-finite `(rhat0, r)`, `(rhat0, v)`, or omega, or a non-finite residual, and keep the last finite iterate, rather than running to `max_iterations` on a NaN residual
 - [[COMPASS-PSAAP PR 3]](https://github.com/COMPASS-PSAAP/parthenon/pull/3) Cap the `MDRangePolicy` innermost tile at the maximum total tile size so `par_reduce` over rows wider than 512 cells runs on CUDA
 - [[COMPASS-PSAAP PR 2]](https://github.com/COMPASS-PSAAP/parthenon/pull/2) Find HDF5 in `parthenonConfig.cmake` so downstream builds can link the exported `HDF5_C` target
 - [[COMPASS-PSAAP PR 1]](https://github.com/COMPASS-PSAAP/parthenon/pull/1) Build `particle-tracers` when regression tests need it

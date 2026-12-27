@@ -10,9 +10,13 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef SOLVERS_BICGSTAB_SOLVER_HPP_
 #define SOLVERS_BICGSTAB_SOLVER_HPP_
 
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -210,6 +214,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         initialize | copy_p | copy_rhat0 | get_rhs2_rhat0r_init, "zero factors",
         [](BiCGSTABSolver *solver, Mesh *pm) {
           solver->iter_counter = -1;
+          solver->breakdown = nullptr;
           solver->rhs2 = solver->res_rhat0r.val[0];
           solver->initial_residual = std::sqrt(solver->rhs2 / pm->GetTotalCells());
           return TaskStatus::complete;
@@ -282,6 +287,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_rhat0v, "h <- x + alpha u",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_x,
            std::shared_ptr<MeshData<Real>> &md_u, std::shared_ptr<MeshData<Real>> &md_h) {
+          if (solver->AlphaBreakdown()) return TaskStatus::complete;
           Real alpha = solver->rhat0r_old / solver->rhat0v.val;
           return AddFieldsAndStore<FieldTL>(md_x, md_u, md_h, 1.0, alpha);
         },
@@ -292,6 +298,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_rhat0v, "s <- r - alpha v",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_r,
            std::shared_ptr<MeshData<Real>> &md_v, std::shared_ptr<MeshData<Real>> &md_s) {
+          if (solver->AlphaBreakdown()) return TaskStatus::complete;
           Real alpha = solver->rhat0r_old / solver->rhat0v.val;
           return AddFieldsAndStore<FieldTL>(md_r, md_v, md_s, 1.0, -alpha);
         },
@@ -350,6 +357,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_tt_ts, "x <- h + omega u",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_h,
            std::shared_ptr<MeshData<Real>> &md_u, std::shared_ptr<MeshData<Real>> &md_x) {
+          if (solver->AlphaBreakdown() || solver->OmegaBreakdown())
+            return TaskStatus::complete;
           Real omega = robust::ratio(solver->tt_ts.val[1], solver->tt_ts.val[0]);
           return AddFieldsAndStore<FieldTL>(md_h, md_u, md_x, 1.0, omega);
         },
@@ -360,6 +369,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_tt_ts, "r <- s - omega t",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_s,
            std::shared_ptr<MeshData<Real>> &md_t, std::shared_ptr<MeshData<Real>> &md_r) {
+          if (solver->AlphaBreakdown() || solver->OmegaBreakdown())
+            return TaskStatus::complete;
           Real omega = robust::ratio(solver->tt_ts.val[1], solver->tt_ts.val[0]);
           return AddFieldsAndStore<FieldTL>(md_s, md_t, md_r, 1.0, -omega);
         },
@@ -378,6 +389,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
           Real rms_err = std::sqrt(solver->res_rhat0r.val[0] / pmesh->GetTotalCells());
           if (Globals::my_rank == 0 && solver->params_.print_per_step)
             printf("%i %e\n", solver->iter_counter * 2 + 2, rms_err);
+          solver->RecordBreakdown(rms_err, pmesh);
           return TaskStatus::complete;
         },
         this, pmesh);
@@ -388,6 +400,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
         get_res2_rhat0r, "p <- r + beta * (p - omega * v)",
         [](BiCGSTABSolver *solver, std::shared_ptr<MeshData<Real>> &md_p,
            std::shared_ptr<MeshData<Real>> &md_v, std::shared_ptr<MeshData<Real>> &md_r) {
+          if (solver->breakdown) return TaskStatus::complete;
           Real alpha = solver->rhat0r_old / solver->rhat0v.val;
           Real omega = robust::ratio(solver->tt_ts.val[1], solver->tt_ts.val[0]);
           Real beta = solver->res_rhat0r.val[1] / solver->rhat0r_old * alpha / omega;
@@ -406,7 +419,7 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
           solver->final_residual = rms_res;
           solver->final_iteration = solver->iter_counter;
           Real rel_tol = *rel_res_tol * std::sqrt(solver->rhs2 / pmesh->GetTotalCells());
-          if ((rms_res < rel_tol) || (rms_res < *abs_res_tol) ||
+          if ((rms_res < rel_tol) || (rms_res < *abs_res_tol) || solver->breakdown ||
               (solver->iter_counter >= max_iter)) {
             solver->final_residual = rms_res;
             solver->final_iteration = solver->iter_counter;
@@ -422,6 +435,8 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
 
   Real GetSquaredResidualSum() const { return res_rhat0r.val[0]; }
   int GetCurrentIterations() const { return iter_counter; }
+  // What broke down in the last solve, or nullptr if nothing did
+  const char *GetBreakdown() const { return breakdown; }
 
   BiCGSTABParams &GetParams() { return params_; }
 
@@ -432,8 +447,56 @@ class BiCGSTABSolver : public SolverBase, BiCGSTABSolverCounter {
   AllReduce<Real> rhat0v, residual;
   AllReduce<summable_array_t<Real, 2>> tt_ts, res_rhat0r;
   Real rhat0r_old, rhs2;
+  const char *breakdown = nullptr;
   equations_t eqs_;
   std::string container_;
+
+  // Breakdowns are found from the reduced scalars alone, so every task list reaches the
+  // same answer without a task of its own, which would change the order of the dot
+  // products' sums. An update that a breakdown would fill with non-finite values is
+  // skipped, so x keeps the last finite iterate. A zero or non-finite (rhat0, r) or
+  // (rhat0, v), or a non-finite alpha, breaks the h and s updates
+  const char *AlphaBreakdown() const {
+    const Real rho = rhat0r_old, rhat0v_val = rhat0v.val;
+    if (rho == 0.0 || !std::isfinite(rho)) return "(rhat0, r) zero or not finite";
+    if (rhat0v_val == 0.0 || !std::isfinite(rhat0v_val))
+      return "(rhat0, v) zero or not finite";
+    if (!std::isfinite(rho / rhat0v_val)) return "alpha not finite";
+    return nullptr;
+  }
+  // A non-finite omega breaks the x and r updates. A zero omega does not, since s = 0,
+  // convergence, also makes it zero
+  const char *OmegaBreakdown() const {
+    return std::isfinite(robust::ratio(tt_ts.val[1], tt_ts.val[0])) ? nullptr
+                                                                    : "omega not finite";
+  }
+  // Once per iteration, after r: records the first breakdown and reports it. Short of
+  // convergence, a non-finite residual, a zero omega, or a non-finite beta is one too,
+  // since beta would carry it into p. The solve then ends with the residual of the kept
+  // iterate, above tolerance
+  void RecordBreakdown(const Real rms_res, Mesh *pmesh) {
+    const char *cause = AlphaBreakdown();
+    if (cause == nullptr) cause = OmegaBreakdown();
+    const Real rel_tol =
+        *params_.relative_residual_tolerance * std::sqrt(rhs2 / pmesh->GetTotalCells());
+    if (cause == nullptr &&
+        !(rms_res < rel_tol || rms_res < *params_.absolute_residual_tolerance)) {
+      const Real omega = robust::ratio(tt_ts.val[1], tt_ts.val[0]);
+      const Real beta =
+          res_rhat0r.val[1] / rhat0r_old * (rhat0r_old / rhat0v.val) / omega;
+      if (!std::isfinite(rms_res)) {
+        cause = "residual not finite";
+      } else if (omega == 0.0) {
+        cause = "omega zero";
+      } else if (!std::isfinite(beta)) {
+        cause = "beta not finite";
+      }
+    }
+    if (cause == nullptr || breakdown != nullptr) return;
+    breakdown = cause;
+    if (Globals::my_rank == 0)
+      printf("# BiCGSTAB breakdown at iteration %i: %s\n", iter_counter + 1, cause);
+  }
 };
 
 } // namespace solvers
