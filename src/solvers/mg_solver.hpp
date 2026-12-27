@@ -10,6 +10,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef SOLVERS_MG_SOLVER_HPP_
 #define SOLVERS_MG_SOLVER_HPP_
 
@@ -301,10 +304,16 @@ class MGSolver : public SolverBase, MGSolverCounter {
     auto pack_xnew = desc.GetPack(md_xnew.get());
     const int scratch_size = 0;
     const int scratch_level = 0;
+    // Chunks of each plane's points, sized from the first block; a team strides over the
+    // points of any larger block
+    const IndexRange ib_entire = md_rhs->GetBoundsI(IndexDomain::entire, te);
+    const utils::VectorChunks chunks((jb.e - jb.s) * (ib_entire.e - ib_entire.s + 1) +
+                                     ib.e - ib.s + 1);
     parthenon::par_for_outer(
         DEFAULT_OUTER_LOOP_PATTERN, "Jacobi", DevExecSpace(), scratch_size, scratch_level,
-        0, pack_rhs.GetNBlocks() - 1, kb.s, kb.e,
-        KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int k) {
+        0, pack_rhs.GetNBlocks() - 1, kb.s, kb.e, 0, chunks.number - 1,
+        KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int k,
+                      const int chunk) {
           const int nvars = pack_rhs.GetUpperBound(b) - pack_rhs.GetLowerBound(b) + 1;
           for (int c = 0; c < nvars; ++c) {
             Real *Ax = &pack_Ax(b, te, c, k, jb.s, ib.s);
@@ -315,13 +324,17 @@ class MGSolver : public SolverBase, MGSolverCounter {
             // Use ptr arithmetic to get the number of points we need to go over
             // (including ghost zones) to get from (k, jb.s, ib.s) to (k, jb.e, ib.e)
             const int npoints = &pack_Ax(b, te, c, k, jb.e, ib.e) - Ax + 1;
-            parthenon::par_for_inner(
-                DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints - 1, [&](const int idx) {
-                  const Real off_diag = Ax[idx] - diag[idx] * xo[idx];
-                  const Real val = prhs[idx] - off_diag;
-                  xn[idx] =
-                      weight * robust::ratio(val, diag[idx]) + (1.0 - weight) * xo[idx];
-                });
+            for (int s = chunk * chunks.size; s < npoints;
+                 s += chunks.number * chunks.size) {
+              parthenon::par_for_inner(
+                  DEFAULT_INNER_LOOP_PATTERN, member, s,
+                  Kokkos::min(s + chunks.size, npoints) - 1, [&](const int idx) {
+                    const Real off_diag = Ax[idx] - diag[idx] * xo[idx];
+                    const Real val = prhs[idx] - off_diag;
+                    xn[idx] =
+                        weight * robust::ratio(val, diag[idx]) + (1.0 - weight) * xo[idx];
+                  });
+            }
           }
         });
     return TaskStatus::complete;
