@@ -42,6 +42,7 @@ list(APPEND unit_tests_SOURCES
     test_pararrays.cpp
     test_sparse_pack.cpp
     test_solver_utils.cpp
+    test_bicgstab.cpp
     test_parameter_input.cpp
     test_error_checking.cpp
     test_object_pool.cpp

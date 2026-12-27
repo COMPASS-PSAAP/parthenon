@@ -74,6 +74,12 @@ Some notes:
 - All solvers inherit from ``SolverBase``, so the best practice is to stash a shared pointer to a 
   ``SolverBase`` object in params during initialization and pull this solver out while building a 
   task list. This should make switching between solvers trivial.
+- ``BiCGSTABSolver`` stops at a breakdown, a zero or non-finite :math:`(\hat r_0, r)`,
+  :math:`(\hat r_0, v)`, or :math:`\omega`, or a non-finite residual, and prints the
+  iteration and the cause. The solution keeps the last finite iterate, and
+  ``GetFinalResidual()`` returns its residual, which is above the tolerance, so a caller's
+  convergence check sees the failure. ``GetBreakdown()`` returns the cause, or
+  ``nullptr`` if the solve did not break down.
 - For any solver involving geometric multigrid, the input parameter 
   ``parthenon/mesh/multigrid`` must be set to ``true``. This tells the ``Mesh``
   to build the coarsened blocks associated with the multi-grid hierarchy.
