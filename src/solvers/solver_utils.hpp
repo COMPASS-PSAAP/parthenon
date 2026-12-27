@@ -10,6 +10,9 @@
 // license in this material to reproduce, prepare derivative works, distribute copies to
 // the public, perform publicly and display publicly, and to permit others to do so.
 //========================================================================================
+
+// This file was made in part with generative AI.
+
 #ifndef SOLVERS_SOLVER_UTILS_HPP_
 #define SOLVERS_SOLVER_UTILS_HPP_
 
@@ -151,6 +154,34 @@ struct Stencil {
 
 namespace utils {
 
+// CopyData, SetToZero, and AddFieldsAndStore split each block's cells into chunks of at
+// most this many and launch one team per chunk, rather than one per block, so that a
+// few large blocks still occupy a whole GPU. A chunk size of at least a block's cell
+// count launches one team per block.
+inline int &VectorChunkSizeStorage() {
+  static int chunk_size = 8192;
+  return chunk_size;
+}
+inline int GetVectorChunkSize() { return VectorChunkSizeStorage(); }
+inline void SetVectorChunkSize(const int chunk_size) {
+  PARTHENON_REQUIRE_THROWS(chunk_size > 0, "Vector chunk size must be positive");
+  VectorChunkSizeStorage() = chunk_size;
+}
+
+// n items, each of item_size cells, in chunks of at least one item and at most
+// GetVectorChunkSize() cells, the last of which may be short. A MeshData without blocks
+// has no items and no chunks
+struct VectorChunks {
+  int nitems, size, number;
+  explicit VectorChunks(const int n, const int item_size = 1)
+      : nitems(n), size(std::clamp(GetVectorChunkSize() / std::max(item_size, 1), 1,
+                                   std::max(n, 1))),
+        number((n + size - 1) / size) {}
+  KOKKOS_INLINE_FUNCTION IndexRange operator()(const int chunk) const {
+    return IndexRange{chunk * size, Kokkos::min((chunk + 1) * size, nitems) - 1};
+  }
+};
+
 namespace between_fields {
 template <class in_t, class out_t, bool only_fine_on_composite = true>
 TaskStatus CopyData(const std::shared_ptr<MeshData<Real>> &md) {
@@ -166,16 +197,17 @@ TaskStatus CopyData(const std::shared_ptr<MeshData<Real>> &md) {
   const int scratch_level = 0;
   // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  const VectorChunks chunks(npoints_inner);
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "CopyData", DevExecSpace(), scratch_size, scratch_level,
-      0, pack.GetNBlocks() - 1, KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
+      0, pack.GetNBlocks() - 1, 0, chunks.number - 1,
+      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int chunk) {
         const int nvars =
             pack.GetUpperBound(b, in_t()) - pack.GetLowerBound(b, in_t()) + 1;
         for (int c = 0; c < nvars; ++c) {
           Real *in = &pack(b, te, in_t(c), kb.s, jb.s, ib.s);
           Real *out = &pack(b, te, out_t(c), kb.s, jb.s, ib.s);
-          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0,
-                                   npoints_inner - 1,
+          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, chunks(chunk),
                                    [&](const int idx) { out[idx] = in[idx]; });
         }
       });
@@ -199,16 +231,16 @@ TaskStatus CopyData(const std::shared_ptr<MeshData<Real>> &md_in,
   const int scratch_level = 0;
   // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  const VectorChunks chunks(npoints_inner);
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "CopyData", DevExecSpace(), scratch_size, scratch_level,
-      0, pack_in.GetNBlocks() - 1,
-      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
+      0, pack_in.GetNBlocks() - 1, 0, chunks.number - 1,
+      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int chunk) {
         const int nvars = pack_in.GetUpperBound(b) - pack_in.GetLowerBound(b) + 1;
         for (int c = 0; c < nvars; ++c) {
           Real *in = &pack_in(b, te, c, kb.s, jb.s, ib.s);
           Real *out = &pack_out(b, te, c, kb.s, jb.s, ib.s);
-          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, 0,
-                                   npoints_inner - 1,
+          parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, chunks(chunk),
                                    [&](const int idx) { out[idx] = in[idx]; });
         }
       });
@@ -231,20 +263,34 @@ TaskStatus SetToZero(const std::shared_ptr<MeshData<Real>> &md) {
   const std::size_t scratch_size_in_bytes = 0;
   const int scratch_level = 1;
   const int ng = parthenon::Globals::nghost;
+  // Chunks of whole rows of the interior, sized from the first block; a team strides over
+  // the rows of any larger block
+  const IndexRange ib0 = md->GetBoundsI(IndexDomain::interior, te);
+  const IndexRange jb0 = md->GetBoundsJ(IndexDomain::interior, te);
+  const IndexRange kb0 = md->GetBoundsK(IndexDomain::interior, te);
+  const VectorChunks chunks((jb0.e - jb0.s + 1) * (kb0.e - kb0.s + 1), ib0.e - ib0.s + 1);
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "SetFieldsToZero", DevExecSpace(),
-      scratch_size_in_bytes, scratch_level, 0, pack.GetNBlocks() - 1,
-      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
+      scratch_size_in_bytes, scratch_level, 0, pack.GetNBlocks() - 1, 0,
+      chunks.number - 1,
+      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int chunk) {
         auto cb = GetIndexShape(pack(b, te, 0), ng);
         const auto &coords = pack.GetCoordinates(b);
         IndexRange ib = cb.GetBoundsI(IndexDomain::interior, te);
         IndexRange jb = cb.GetBoundsJ(IndexDomain::interior, te);
         IndexRange kb = cb.GetBoundsK(IndexDomain::interior, te);
+        const int nj = jb.e - jb.s + 1;
+        const int nrows = nj * (kb.e - kb.s + 1);
         const int nvars = pack.GetUpperBound(b) - pack.GetLowerBound(b) + 1;
         for (int c = 0; c < nvars; ++c) {
-          parthenon::par_for_inner(
-              DEFAULT_INNER_LOOP_PATTERN, member, kb.s, kb.e, jb.s, jb.e, ib.s, ib.e,
-              [&](int k, int j, int i) { pack(b, te, c, k, j, i) = 0.0; });
+          for (int r = chunk * chunks.size; r < nrows; r += chunks.number * chunks.size) {
+            parthenon::par_for_inner(DEFAULT_INNER_LOOP_PATTERN, member, r,
+                                     Kokkos::min(r + chunks.size, nrows) - 1, ib.s, ib.e,
+                                     [&](const int row, const int i) {
+                                       pack(b, te, c, kb.s + row / nj, jb.s + row % nj,
+                                            i) = 0.0;
+                                     });
+          }
         }
       });
   return TaskStatus::complete;
@@ -279,17 +325,18 @@ TaskStatus AddFieldsAndStoreInteriorSelect(const std::shared_ptr<MeshData<Real>>
   const int scratch_level = 0;
   // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  const VectorChunks chunks(npoints_inner);
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "AddFieldsAndStore", DevExecSpace(), scratch_size,
-      scratch_level, 0, pack.GetNBlocks() - 1,
-      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
+      scratch_level, 0, pack.GetNBlocks() - 1, 0, chunks.number - 1,
+      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int chunk) {
         const int nvars = pack.GetUpperBound(b, a_t()) - pack.GetLowerBound(b, a_t()) + 1;
         for (int c = 0; c < nvars; ++c) {
           Real *avar = &pack(b, te, a_t(c), kb.s, jb.s, ib.s);
           Real *bvar = &pack(b, te, b_t(c), kb.s, jb.s, ib.s);
           Real *out = &pack(b, te, out_t(c), kb.s, jb.s, ib.s);
           parthenon::par_for_inner(
-              DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints_inner - 1,
+              DEFAULT_INNER_LOOP_PATTERN, member, chunks(chunk),
               [&](const int idx) { out[idx] = wa * avar[idx] + wb * bvar[idx]; });
         }
       });
@@ -333,17 +380,18 @@ TaskStatus AddFieldsAndStoreInteriorSelect(const std::shared_ptr<MeshData<Real>>
   const int scratch_level = 0;
   // Warning: This inner loop strategy only works because we are using IndexDomain::entire
   const int npoints_inner = (kb.e - kb.s + 1) * (jb.e - jb.s + 1) * (ib.e - ib.s + 1);
+  const VectorChunks chunks(npoints_inner);
   parthenon::par_for_outer(
       DEFAULT_OUTER_LOOP_PATTERN, "AddFieldsAndStore", DevExecSpace(), scratch_size,
-      scratch_level, 0, pack_a.GetNBlocks() - 1,
-      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b) {
+      scratch_level, 0, pack_a.GetNBlocks() - 1, 0, chunks.number - 1,
+      KOKKOS_LAMBDA(parthenon::team_mbr_t member, const int b, const int chunk) {
         const int nvars = pack_a.GetUpperBound(b) - pack_a.GetLowerBound(b) + 1;
         for (int c = 0; c < nvars; ++c) {
           Real *avar = &pack_a(b, te, c, kb.s, jb.s, ib.s);
           Real *bvar = &pack_b(b, te, c, kb.s, jb.s, ib.s);
           Real *out = &pack_out(b, te, c, kb.s, jb.s, ib.s);
           parthenon::par_for_inner(
-              DEFAULT_INNER_LOOP_PATTERN, member, 0, npoints_inner - 1,
+              DEFAULT_INNER_LOOP_PATTERN, member, chunks(chunk),
               [&](const int idx) { out[idx] = wa * avar[idx] + wb * bvar[idx]; });
         }
       });

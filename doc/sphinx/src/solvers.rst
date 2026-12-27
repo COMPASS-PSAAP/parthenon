@@ -84,6 +84,13 @@ Some notes:
   easily define their own prolongation operators. The prolongation functor is passed as a template 
   argument to the multi-grid solver class. An example of using these interior prolongation
   operators is contained in the ``poisson_gmg`` example.
+- The vector utilities in ``solvers/solver_utils.hpp`` that the solvers call,
+  ``CopyData``, ``SetToZero``, and ``AddFieldsAndStore``, split each block's cells into
+  chunks and launch one team per chunk, so that a mesh of a few large blocks still
+  occupies a whole GPU. ``solvers::utils::SetVectorChunkSize(n)`` sets the largest
+  chunk, in cells, at run time, and ``GetVectorChunkSize()`` returns it; a chunk at least
+  as large as a block launches one team per block, as before chunking. The benchmark
+  ``benchmarks/solver_utils`` times the utilities at a range of chunk sizes.
 
 
 
